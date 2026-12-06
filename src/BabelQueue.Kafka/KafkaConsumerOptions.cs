@@ -11,7 +11,13 @@ public sealed class KafkaConsumerOptions
     /// <summary>The retry/DLQ topology; enables per-record retry, delay, and dead-lettering.</summary>
     public RetryTopics? RetryTopics { get; set; }
 
-    /// <summary>Attempts before terminal dead-lettering (default 3).</summary>
+    /// <summary>
+    /// Attempts before terminal dead-lettering (default 3). It also bounds an unknown URN under <c>fail</c>: the record is
+    /// redelivered (not committed) until this many deliveries are counted, then dead-lettered or, with no DLQ topic,
+    /// committed and dropped with a warning (ADR-0044). With no retry tiers it bounds a failing handler
+    /// the same way (redelivered in place, then written to the DLQ topic or, with none, committed and dropped with a
+    /// <c>reason=exhausted</c> warning).
+    /// </summary>
     public int MaxTries { get; set; } = 3;
 
     /// <summary>Strategy for a URN with no handler: <see cref="UnknownUrnStrategy"/> values (default <c>fail</c>).</summary>

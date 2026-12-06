@@ -179,14 +179,21 @@ public sealed class KafkaConsumerTests
     }
 
     [Fact]
-    public async Task RetryWithoutTopicsOrDlqRaises()
+    public async Task HandlerFailureWithoutTopicsOrDlqIsRedeliveredInPlaceAndNeverRaises()
     {
+        // ADR-0044 decision 3 (owner decision 2026-12-05): with neither tiers nor a DLQ a failing handler is no longer
+        // raised to the caller; the full bounded sequence is covered by TerminalDropTests.
         var handlers = new Dictionary<string, BabelHandler>
         {
             [Urn] = (_, _, _) => throw new InvalidOperationException("boom"),
         };
-        var consumer = new KafkaConsumer(ConsumerWith(ResultFor(Envelope(0))).Object, handlers);
-        await Assert.ThrowsAsync<BabelQueueException>(() => consumer.PollAsync());
+        var consumer = ConsumerWith(ResultFor(Envelope(0)));
+
+        var count = await new KafkaConsumer(consumer.Object, handlers).PollAsync();
+
+        Assert.Equal(1, count);
+        consumer.Verify(c => c.Commit(It.IsAny<ConsumeResult<byte[], byte[]>>()), Times.Never);
+        consumer.Verify(c => c.Seek(It.IsAny<TopicPartitionOffset>()), Times.Once);
     }
 
     [Fact]
