@@ -75,12 +75,17 @@ internal static class EnvelopeShape
             try
             {
                 problem = CheckObject(root, "", Top, null);
+                if (problem is null)
+                {
+                    MaterialiseStrings(root);
+                }
             }
             catch (InvalidOperationException e)
             {
-                // System.Text.Json cannot materialise a member name holding a lone UTF-16 surrogate escape
-                // (e.g. "\ud800"); the core codec cannot carry it either, so it is poison here, never a throw.
-                return Undecodable("a member name is not representable (lone UTF-16 surrogate escape).", e);
+                // System.Text.Json cannot materialise a member name or string holding a lone UTF-16 surrogate escape
+                // (e.g. "\ud800"); ADR-0045 decision 1 makes such a body poison wherever the escape sits, so it is poison
+                // here, never a throw.
+                return Undecodable("a string is not representable (lone UTF-16 surrogate escape).", e);
             }
             if (problem is not null)
             {
@@ -89,6 +94,41 @@ internal static class EnvelopeShape
             return ExceedsCoreDepth(root)
                 ? Undecodable("nesting is deeper than the core codec can decode (" + CoreMaxDepth + " levels); the body is parked verbatim.", null)
                 : null;
+        }
+    }
+
+    /// <summary>
+    /// Reads every member name and string value of <paramref name="root"/> once. The typed checks above read only the known members,
+    /// and <c>EnvelopeCodec.Decode</c> keeps an unknown or forbidden member as an unread element, so a lone surrogate escape there
+    /// (ADR-0045 decision 1: anywhere in the body) would otherwise reach a handler; reading it makes System.Text.Json throw
+    /// <see cref="InvalidOperationException"/>, which <see cref="Violation"/> turns into poison. Iterative: the parse accepts 10000 levels.
+    /// </summary>
+    private static void MaterialiseStrings(JsonElement root)
+    {
+        var pending = new Stack<JsonElement>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var element = pending.Pop();
+            switch (element.ValueKind)
+            {
+                case JsonValueKind.String:
+                    _ = element.GetString();
+                    break;
+                case JsonValueKind.Object:
+                    foreach (var property in element.EnumerateObject())
+                    {
+                        _ = property.Name;
+                        pending.Push(property.Value);
+                    }
+                    break;
+                case JsonValueKind.Array:
+                    foreach (var item in element.EnumerateArray())
+                    {
+                        pending.Push(item);
+                    }
+                    break;
+            }
         }
     }
 

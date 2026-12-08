@@ -9,6 +9,10 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+### Fixed
+
+- **A lone UTF-16 surrogate escape anywhere in a body is poison (ADR-0045).** The shape scan read only the known members and member names, so a body with an unpaired surrogate escape (`"\ud800"`) in an unknown or forbidden member's value (`"x":"\ud800"`, `"timestamp":"\ud800"`), inside a nested array or in a `urn` alias next to a `job` was decoded and delivered to the handler, while the same escape in `data`, `job` or a member name was already poison. The scan now reads every string and member name, so the body is parked in `<topic>.dlq` with `reason: "poison"` (the ADR-0035 wrapper, the text unchanged) and the offset is committed, wherever the escape sits. A valid surrogate pair is still delivered. Nothing changes on the wire (`schema_version` stays `1`); no new `BabelQueue.Core` requirement.
+
 ## [1.6.0] - 2026-12-05
 
 ### Changed

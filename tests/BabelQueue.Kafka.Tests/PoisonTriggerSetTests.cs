@@ -190,6 +190,13 @@ public sealed class PoisonTriggerSetTests
     [InlineData("{\"\\ud800\":1,\"job\":\"" + Urn + "\"}")]
     [InlineData("{\"job\":\"\\ud800\"}")]
     [InlineData("{\"job\":\"" + Urn + "\",\"data\":{\"k\":\"\\udc00\"}}")]
+    // ADR-0045 decision 1: anywhere in the body, also where the core decoder never reads it (an unknown or forbidden member, a
+    // `urn` alias next to a `job`); the body is otherwise a valid envelope, so only the escape makes it poison.
+    [InlineData("{\"job\":\"" + Urn + "\",\"trace_id\":\"t\",\"data\":{},\"meta\":{\"schema_version\":1},\"x\":\"\\ud800\"}")]
+    [InlineData("{\"job\":\"" + Urn + "\",\"trace_id\":\"t\",\"data\":{},\"meta\":{\"schema_version\":1},\"x\":[{\"k\":\"\\udc00\"}]}")]
+    [InlineData("{\"job\":\"" + Urn + "\",\"trace_id\":\"t\",\"data\":{},\"meta\":{\"schema_version\":1,\"x\":\"\\ud800\"}}")]
+    [InlineData("{\"job\":\"" + Urn + "\",\"trace_id\":\"t\",\"data\":{},\"meta\":{\"schema_version\":1},\"timestamp\":\"\\ud800\"}")]
+    [InlineData("{\"job\":\"" + Urn + "\",\"trace_id\":\"t\",\"data\":{},\"meta\":{\"schema_version\":1},\"urn\":\"\\ud800\"}")]
     public async Task ABodyTheCoreDecoderThrowsOnIsDeadLetteredAsPoisonNeverLeftToWedgeThePartition(string body)
     {
         // A lone surrogate escape passes the shape scan (Go accepts it as U+FFFD) but the core decoder cannot carry it:
