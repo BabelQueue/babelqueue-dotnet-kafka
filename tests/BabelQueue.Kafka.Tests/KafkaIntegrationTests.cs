@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -188,6 +189,272 @@ public sealed class KafkaIntegrationTests
         Assert.Equal(body, dead.Message.Value);
         Assert.Equal("2", KafkaHeaders.GetString(dead.Message.Headers, KafkaHeaders.SchemaVersion));
         Assert.Equal(0, handled);
+    }
+
+    private sealed class DropCapture : System.Diagnostics.TraceListener
+    {
+        private readonly string _filter;
+        private readonly List<string> _messages = new();
+
+        public DropCapture(string filter)
+        {
+            _filter = filter;
+            System.Diagnostics.Trace.Listeners.Add(this);
+        }
+
+        public IReadOnlyList<string> Messages
+        {
+            get { lock (_messages) { return _messages.ToList(); } }
+        }
+
+        public override void Write(string? message) => WriteLine(message);
+
+        public override void WriteLine(string? message)
+        {
+            if (message is not null && message.Contains(_filter, StringComparison.Ordinal) && message.Contains("terminal drop", StringComparison.Ordinal))
+            {
+                lock (_messages) { _messages.Add(message); }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                System.Diagnostics.Trace.Listeners.Remove(this);
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <summary>
+    /// ADR-0044 on a live partition: an unknown URN under <c>fail</c> used to stall the partition for good. It is now
+    /// redelivered until <c>MaxTries</c> and then dead-lettered (<c>reason: unknown_urn</c>); the record behind it is handled.
+    /// </summary>
+    [KafkaIntegrationFact]
+    public async Task UnknownUrnFailDoesNotStallThePartitionAndEndsInTheDlq()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var work = "bq-it-unknown-" + suffix;
+        const string knownUrn = "urn:babel:orders:known";
+        var topology = RetryTopics.ForTopic(work).Tier(TimeSpan.FromSeconds(1)).Build();
+        var dlq = topology.DlqTopic!;
+        await CreateTopicsAsync(work, topology.Tiers[0].Topic, dlq);
+
+        var handled = 0;
+        using (var producer = NewProducer())
+        using (var raw = NewConsumer("bq-it-group-" + suffix, work))
+        {
+            var handlers = new Dictionary<string, BabelHandler>
+            {
+                [knownUrn] = (_, _, _) =>
+                {
+                    Interlocked.Increment(ref handled);
+                    return Task.CompletedTask;
+                },
+            };
+            var worker = new KafkaConsumer(raw, handlers, new KafkaConsumerOptions
+            {
+                Producer = producer,
+                RetryTopics = topology,
+                MaxTries = 3,
+                PollTimeout = TimeSpan.FromMilliseconds(500),
+            });
+
+            var publisher = KafkaPublisher.Create(producer, topology);
+            await publisher.PublishAsync(Urn, new Dictionary<string, object?> { ["order_id"] = 7 }, "trace-it-unknown");
+            await publisher.PublishAsync(knownUrn, new Dictionary<string, object?> { ["order_id"] = 8 }, "trace-it-known");
+
+            var stop = DateTime.UtcNow + Deadline;
+            while (Volatile.Read(ref handled) == 0 && DateTime.UtcNow < stop)
+            {
+                try
+                {
+                    await worker.PollAsync();
+                }
+                catch (UnknownUrnException)
+                {
+                    // redelivered on the next poll, until the cap
+                }
+            }
+
+            Assert.Equal(1, handled);
+        }
+
+        var dead = AwaitDlqRecord(dlq);
+        var envelope = EnvelopeCodec.Decode(Encoding.UTF8.GetString(dead.Message.Value));
+        Assert.Equal("unknown_urn", envelope.DeadLetter!.Reason);
+        Assert.Equal("trace-it-unknown", envelope.TraceId);
+    }
+
+    /// <summary>ADR-0044 on a live partition with no DLQ: the unknown URN is committed and dropped with a warning, the next record is handled.</summary>
+    [KafkaIntegrationFact]
+    public async Task UnknownUrnFailWithNoDlqIsDroppedAndLoggedAndThePartitionAdvances()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var work = "bq-it-nodlq-" + suffix;
+        const string knownUrn = "urn:babel:orders:known";
+        var topology = RetryTopics.ForTopic(work).Tier(TimeSpan.FromSeconds(1)).WithoutDlq().Build();
+        await CreateTopicsAsync(work, topology.Tiers[0].Topic);
+
+        var handled = 0;
+        using var capture = new DropCapture("trace-it-nodlq");
+        using (var producer = NewProducer())
+        using (var raw = NewConsumer("bq-it-group-" + suffix, work))
+        {
+            var handlers = new Dictionary<string, BabelHandler>
+            {
+                [knownUrn] = (_, _, _) =>
+                {
+                    Interlocked.Increment(ref handled);
+                    return Task.CompletedTask;
+                },
+            };
+            var worker = new KafkaConsumer(raw, handlers, new KafkaConsumerOptions
+            {
+                Producer = producer,
+                RetryTopics = topology,
+                MaxTries = 3,
+                PollTimeout = TimeSpan.FromMilliseconds(500),
+            });
+
+            var publisher = KafkaPublisher.Create(producer, topology);
+            await publisher.PublishAsync(Urn, new Dictionary<string, object?> { ["order_id"] = 7 }, "trace-it-nodlq");
+            await publisher.PublishAsync(knownUrn, new Dictionary<string, object?> { ["order_id"] = 8 }, "trace-it-known");
+
+            var stop = DateTime.UtcNow + Deadline;
+            while (Volatile.Read(ref handled) == 0 && DateTime.UtcNow < stop)
+            {
+                try
+                {
+                    await worker.PollAsync();
+                }
+                catch (UnknownUrnException)
+                {
+                    // redelivered on the next poll, until the cap
+                }
+            }
+
+            Assert.Equal(1, handled);
+        }
+
+        var record = Assert.Single(capture.Messages);
+        Assert.Contains("reason=unknown_urn", record, StringComparison.Ordinal);
+        Assert.Contains($"queue={work}", record, StringComparison.Ordinal);
+        Assert.EndsWith("attempts=3", record, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// ADR-0044 on a live partition with neither retry tiers nor a DLQ: a failing handler is redelivered in place until
+    /// <c>MaxTries</c>, then committed and dropped with a <c>reason=exhausted</c> warning; the record behind it is handled.
+    /// </summary>
+    [KafkaIntegrationFact]
+    public async Task HandlerFailureWithNoTiersAndNoDlqIsBoundedAndThePartitionAdvances()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var work = "bq-it-inplace-" + suffix;
+        const string knownUrn = "urn:babel:orders:known";
+        var topology = RetryTopics.ForTopic(work).Tier(TimeSpan.FromSeconds(1)).Build();
+        await CreateTopicsAsync(work);
+
+        var calls = 0;
+        var handled = 0;
+        using var capture = new DropCapture("trace-it-inplace");
+        using (var producer = NewProducer())
+        using (var raw = NewConsumer("bq-it-group-" + suffix, work))
+        {
+            var handlers = new Dictionary<string, BabelHandler>
+            {
+                [Urn] = (_, _, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    throw new InvalidOperationException("boom");
+                },
+                [knownUrn] = (_, _, _) =>
+                {
+                    Interlocked.Increment(ref handled);
+                    return Task.CompletedTask;
+                },
+            };
+            // No RetryTopics: neither tiers nor a DLQ topic.
+            var worker = new KafkaConsumer(raw, handlers, new KafkaConsumerOptions
+            {
+                Producer = producer,
+                MaxTries = 3,
+                PollTimeout = TimeSpan.FromMilliseconds(500),
+            });
+
+            var publisher = KafkaPublisher.Create(producer, topology);
+            await publisher.PublishAsync(Urn, new Dictionary<string, object?> { ["order_id"] = 7 }, "trace-it-inplace");
+            await publisher.PublishAsync(knownUrn, new Dictionary<string, object?> { ["order_id"] = 8 }, "trace-it-known");
+
+            var stop = DateTime.UtcNow + Deadline;
+            while (Volatile.Read(ref handled) == 0 && DateTime.UtcNow < stop)
+            {
+                await worker.PollAsync();
+            }
+
+            Assert.Equal(3, calls);
+            Assert.Equal(1, handled);
+        }
+
+        var record = Assert.Single(capture.Messages);
+        Assert.Contains("reason=exhausted", record, StringComparison.Ordinal);
+        Assert.Contains($"queue={work}", record, StringComparison.Ordinal);
+        Assert.EndsWith("attempts=3", record, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// ADR-0044 on a live partition with a DLQ but no retry tiers: a failing handler is no longer dead-lettered on its first
+    /// failure; it is redelivered in place until <c>MaxTries</c> and only then written to <c>&lt;topic&gt;.dlq</c>.
+    /// </summary>
+    [KafkaIntegrationFact]
+    public async Task HandlerFailureWithADlqButNoTiersIsRedeliveredInPlaceThenDeadLettered()
+    {
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var work = "bq-it-dlqonly-" + suffix;
+        var topology = RetryTopics.ForTopic(work).Build();
+        var dlq = topology.DlqTopic!;
+        await CreateTopicsAsync(work, dlq);
+
+        var calls = 0;
+        using (var producer = NewProducer())
+        using (var raw = NewConsumer("bq-it-group-" + suffix, work))
+        {
+            var handlers = new Dictionary<string, BabelHandler>
+            {
+                [Urn] = (_, _, _) =>
+                {
+                    Interlocked.Increment(ref calls);
+                    throw new InvalidOperationException("boom");
+                },
+            };
+            var worker = new KafkaConsumer(raw, handlers, new KafkaConsumerOptions
+            {
+                Producer = producer,
+                RetryTopics = topology,
+                MaxTries = 3,
+                PollTimeout = TimeSpan.FromMilliseconds(500),
+            });
+
+            await KafkaPublisher.Create(producer, topology)
+                .PublishAsync(Urn, new Dictionary<string, object?> { ["order_id"] = 7 }, "trace-it-dlqonly");
+
+            var stop = DateTime.UtcNow + Deadline;
+            while (Volatile.Read(ref calls) < 3 && DateTime.UtcNow < stop)
+            {
+                await worker.PollAsync();
+            }
+
+            Assert.Equal(3, calls);
+        }
+
+        var dead = AwaitDlqRecord(dlq);
+        var envelope = EnvelopeCodec.Decode(Encoding.UTF8.GetString(dead.Message.Value));
+        Assert.Equal("failed", envelope.DeadLetter!.Reason);
+        Assert.Equal("trace-it-dlqonly", envelope.TraceId);
+        Assert.Equal(3, calls); // never delivered again after the DLQ write
     }
 
     /// <summary>Read the first <paramref name="count"/> records of a single-partition topic from the beginning.</summary>
