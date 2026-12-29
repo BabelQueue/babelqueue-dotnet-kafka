@@ -13,16 +13,16 @@
     <AnalysisLevel>latest-recommended</AnalysisLevel>
 
     <PackageId>BabelQueue.Kafka</PackageId>
-    <Version>1.6.0</Version>
+    <Version>1.6.1</Version>
     <Authors>Muhammet Şafak</Authors>
     <Company>BabelQueue</Company>
-    <Description>Apache Kafka transport for BabelQueue — a canonical-envelope publisher and a URN-routed, process-then-commit consumer (SDK-owned retry topics + DLQ) over Confluent.Kafka, on the framework-agnostic core.</Description>
+    <Description>BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Apache Kafka transport for .NET.</Description>
     <PackageProjectUrl>https://babelqueue.com</PackageProjectUrl>
     <RepositoryUrl>https://github.com/BabelQueue/babelqueue-dotnet-kafka</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageTags>babelqueue;kafka;apache-kafka;confluent;queue;polyglot;messaging</PackageTags>
+    <PackageTags>babelqueue;queue;message-queue;polyglot;cross-language;interoperability;message-envelope;json;messaging;microservices;dotnet;apache-kafka;kafka;confluent</PackageTags>
     <Copyright>Copyright (c) 2026 Muhammet Şafak</Copyright>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
