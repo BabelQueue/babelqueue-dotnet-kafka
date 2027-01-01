@@ -1,5 +1,7 @@
 # BabelQueue — Apache Kafka (.NET)
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 `BabelQueue.Kafka` — an Apache Kafka transport for [BabelQueue](https://babelqueue.com),
 built on [Confluent.Kafka](https://github.com/confluentinc/confluent-kafka-dotnet) and the
 framework-agnostic [`BabelQueue.Core`](https://github.com/BabelQueue/babelqueue-dotnet).
